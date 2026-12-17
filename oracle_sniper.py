@@ -127,7 +127,7 @@ DISPLAY_NAME = env("DISPLAY_NAME", "server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
+RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "70"))
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
 
 SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
@@ -286,7 +286,7 @@ def run():
     subnet_id = pick_subnet(network)
     image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes} | interval: {RETRY_INTERVAL}s")
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
@@ -323,7 +323,7 @@ def run():
                     continue
                 if err.status == 429:
                     log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
+                    wait = RETRY_INTERVAL * 2
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     log(f"#{attempt} {size}: service limit exceeded")
