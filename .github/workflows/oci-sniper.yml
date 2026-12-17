@@ -13,7 +13,7 @@ on:
 
 permissions:
   contents: read
-  actions: write # lets the job disable this workflow after success
+  actions: write # lets the job disable or re-trigger this workflow
 
 concurrency:
   group: oci-sniper
@@ -58,8 +58,8 @@ jobs:
           SHAPE_CONFIGS: "2:12"
           BOOT_VOLUME_GB: ${{ vars.BOOT_VOLUME_GB }}
           DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
-          RUN_MINUTES: ${{ vars.RUN_MINUTES }}
-          RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
+          RUN_MINUTES: ${{ vars.RUN_MINUTES || '25' }}
+          RETRY_INTERVAL_SECONDS: "70"
         run: python oracle_sniper.py
 
       - name: Disable this workflow (instance obtained)
@@ -71,10 +71,5 @@ jobs:
       - name: Trigger next run (after 25 min cycle)
         if: success() && steps.snipe.outputs.done != 'true'
         env:
-          GH_TOKEN: ${{ secrets.WORKFLOW_PAT }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then
-            gh workflow run oci-sniper.yml --repo "${{ github.repository }}"
-          else
-            echo "WORKFLOW_PAT secret is not set; relying on GitHub schedule cron."
-          fi
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || github.token }}
+        run: gh workflow run oci-sniper.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
