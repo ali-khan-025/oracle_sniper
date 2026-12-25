@@ -13,6 +13,7 @@ All configuration comes from environment variables (see README.md).
 """
 
 import os
+import random
 import re
 import smtplib
 import sys
@@ -116,7 +117,7 @@ IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
 AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
-# Tried in order on every attempt: biggest free size first, then smaller ones.
+# Tried in order on every cycle: biggest free size first, then smaller ones.
 SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
@@ -267,6 +268,14 @@ def wait_until_running(compute, instance_id, timeout=600):
     return state
 
 
+def sleep_or_stop(wait, deadline, attempts):
+    if time.time() + wait > deadline:
+        log(f"No capacity this run ({attempts} attempt(s)). Next scheduled run will retry.")
+        return False
+    time.sleep(wait)
+    return True
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -290,12 +299,14 @@ def run():
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
-    while True:
-        attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
+    limit_exceeded_indices = set()
 
-        for ocpus, mem in SHAPE_CONFIGS:
+    while True:
+        for idx, (ocpus, mem) in enumerate(SHAPE_CONFIGS):
+            if idx in limit_exceeded_indices:
+                continue
+
+            attempt += 1
             size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
             details = oci.core.models.LaunchInstanceDetails(
                 compartment_id=COMPARTMENT,
@@ -318,17 +329,14 @@ def run():
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
                     log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
+                    wait = RETRY_INTERVAL + random.uniform(2, 8)
+                elif err.status == 429:
+                    log(f"#{attempt} {size}: rate limited (429) - backing off")
+                    wait = RETRY_INTERVAL * 3 + random.uniform(5, 15)
+                elif err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
+                    log(f"#{attempt} {size}: service limit exceeded (skipping this size)")
+                    limit_exceeded_indices.add(idx)
+                    if len(limit_exceeded_indices) == len(SHAPE_CONFIGS):
                         send_email(
                             "OCI sniper stopped: limit exceeded",
                             f"Every size was refused with a limit error:\n{err.message}\n\n"
@@ -336,14 +344,21 @@ def run():
                         )
                         set_github_output("done", "true")
                         return
-                    continue
-                raise
+                    wait = RETRY_INTERVAL + random.uniform(2, 8)
+                else:
+                    raise
+
+                if not sleep_or_stop(wait, deadline, attempt):
+                    return
+                continue
 
             mask(inst.id)
             log(f"Launch accepted with {size}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
             if state in ("TERMINATED", "TERMINATING"):
                 log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+                if not sleep_or_stop(RETRY_INTERVAL + random.uniform(2, 8), deadline, attempt):
+                    return
                 continue
 
             ip = public_ip_of(compute, network, inst.id)
@@ -365,11 +380,6 @@ def run():
             )
             set_github_output("done", "true")
             return
-
-        if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-            return
-        time.sleep(wait)
 
 
 def main():
