@@ -1,9 +1,9 @@
 """
 OCI Always Free A1 "sniper".
 
-Keeps trying to launch a VM.Standard.A1.Flex (2 OCPU / 12 GB) instance until
-Oracle has capacity, then emails you the details. Designed to run from GitHub
-Actions, and works the same on any Linux box.
+Keeps trying to launch a VM.Standard.A1.Flex instance until Oracle has capacity,
+then emails you the details. Designed to run from GitHub Actions on a cron, but
+works the same on any Linux box.
 
 SAFE FOR PUBLIC REPOS: GitHub Actions logs of a public repo are public, so this
 script never prints OCIDs, IPs, emails or names of your resources. Everything
@@ -80,7 +80,7 @@ def env(name, default=None, required=False):
 
 
 def parse_shapes(raw):
-    """'2:12' -> [(2.0, 12.0)]"""
+    """'2:12,1:6' -> [(2.0, 12.0), (1.0, 6.0)]"""
     shapes = []
     try:
         for part in raw.split(","):
@@ -88,7 +88,7 @@ def parse_shapes(raw):
                 ocpus, mem = part.strip().split(":")
                 shapes.append((float(ocpus), float(mem)))
     except ValueError:
-        fail("SHAPE_CONFIGS must look like '2:12'")
+        fail("SHAPE_CONFIGS must look like '2:12,1:6'")
     if not shapes:
         fail("SHAPE_CONFIGS is empty")
     return shapes
@@ -116,18 +116,18 @@ IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
 AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
-# Only try 2 OCPU / 12 GB by default.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12"))
+# Tried in order on every attempt: biggest free size first, then smaller ones.
+SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
     SHAPE_CONFIGS = [(0, 0)]
 BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
-DISPLAY_NAME = env("DISPLAY_NAME", "server")
+DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "90"))
+RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
 
 SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
@@ -286,7 +286,7 @@ def run():
     subnet_id = pick_subnet(network)
     image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes} | interval: {RETRY_INTERVAL}s")
+    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
@@ -318,14 +318,14 @@ def run():
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
                     log(f"#{attempt} {size}: out of capacity")
-                    if len(SHAPE_CONFIGS) > 1:
-                        time.sleep(RETRY_INTERVAL)
+                    time.sleep(3)
                     continue
                 if err.status == 429:
                     log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 2
+                    wait = RETRY_INTERVAL * 3
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
+                    # Quota partly used elsewhere? A smaller size may still fit.
                     log(f"#{attempt} {size}: service limit exceeded")
                     limit_hits += 1
                     if limit_hits == len(SHAPE_CONFIGS):
@@ -367,7 +367,7 @@ def run():
             return
 
         if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next run will retry.")
+            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
             return
         time.sleep(wait)
 
